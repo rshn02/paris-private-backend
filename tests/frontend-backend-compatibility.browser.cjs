@@ -21,9 +21,9 @@ function backend(){
  const supabase={auth:{getUser:async token=>token==='compat-admin-token'?{data:{user:{id:'compat-admin'}}}:{error:{message:'Invalid token'}}},from(table){let record;return{
   insert(data){record={id:inserts.length+1,...data};inserts.push({table,data:record});return this;},select(){return this;},single:async()=>({data:record}),update(){return this;},eq(){return this;},then(resolve){return Promise.resolve({error:null}).then(resolve);}
  };}};
- const bindings={...load('utils/pricing.js',{},['formatBookingBasePrice','storedBookingPricing']),express,console:{log(){},error(){}},process:{env},supabase,phone,...crypto,rateLimit};
+ const bindings={...load('utils/pricing.js',{ADMIN_QUANTITY_MAX:999},['formatBookingBasePrice','storedBookingPricing']),express,console:{log(){},error(){}},process:{env},supabase,phone,...crypto,rateLimit};
  for(const [file,names]of[
-  ['utils/bookingCapacity.js',['bookingCapacityIssue','validateBookingCapacity','displayBookingVehicle','CHILD_SEAT_POLICY']],
+  ['utils/bookingCapacity.js',['bookingCapacityIssue','validateBookingCapacity','displayBookingVehicle','CHILD_SEAT_POLICY','validateAdminBookingCapacity','hasManualPrice','isAgreedAdminBooking']],
   ['middleware/phoneValidation.js',['validatePhoneInput']],['middleware/emailValidation.js',['validateEmailInput']],
   ['middleware/emailProtection.js',['emailRateLimits','preventDuplicateEmails']],['middleware/validation.js',['validateBookingData']],
   ['middleware/requireAdmin.js',['requireAdmin']],['utils/pricing.js',['formatBookingBasePrice','storedBookingPricing','calculateBookingPrice','calculatePublicBookingPrice','calculateAdminFinalPrice','isSupportedService']]
@@ -39,7 +39,7 @@ function backend(){
 }
 test('all fare grids agree across frontend, creation and modification calculators',()=>{
  const client=vm.runInNewContext(fs.readFileSync(path.join(front,'js/pricing.js'),'utf8')+';({calculatePrice,PRICING})');
- const server=load('utils/pricing.js',{},['calculateBookingPrice']);
+ const server=load('utils/pricing.js',{ADMIN_QUANTITY_MAX:999},['calculateBookingPrice']);
  const manageSource=fs.readFileSync(path.join(root,'routes/manage.js'),'utf8').split('function buildEmailData')[0].replace(/^import\s+[\s\S]*?;\s*$/gm,'');
  const manage=vm.runInNewContext(manageSource+';({calculatePrice})',{express:{Router:()=>({})}});
  let cases=0;

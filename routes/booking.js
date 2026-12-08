@@ -1,4 +1,4 @@
-import { bookingCapacityIssue, validateBookingCapacity, displayBookingVehicle, CHILD_SEAT_POLICY } from "../utils/bookingCapacity.js";
+import { validateAdminBookingCapacity, hasManualPrice, validateBookingCapacity, displayBookingVehicle, CHILD_SEAT_POLICY } from "../utils/bookingCapacity.js";
 import { sendEmail } from "../utils/sendEmail.js";
 import { emailRateLimits, preventDuplicateEmails } from "../middleware/emailProtection.js";
 import { validateEmailInput } from "../middleware/emailValidation.js";
@@ -22,6 +22,15 @@ function cleanAdminText(value, maxLength) {
   return text || null;
 }
 
+// Manual prices and discounts belong to the authenticated admin route only.
+function rejectPublicOverride(req, res, next) {
+  if (req.body?.admin_override != null) {
+    return res.status(400).json({ success: false, code: "ADMIN_PRICE_FORBIDDEN",
+      message: "A custom price cannot be sent with an online booking." });
+  }
+  return next();
+}
+
 function applyServerPricing(allowAdminOverrides) {
   return (req, res, next) => {
     try {
@@ -38,7 +47,10 @@ function applyServerPricing(allowAdminOverrides) {
 
       data.service_type = serviceType;
       data.trip_type = tripType;
-      const calculated = calculateBookingPrice(data, { allowCustomService: allowAdminOverrides });
+      const calculated = calculateBookingPrice(data, {
+        allowCustomService: allowAdminOverrides,
+        quoted: allowAdminOverrides && hasManualPrice(data)
+      });
       const pricing = allowAdminOverrides
         ? calculateAdminFinalPrice(calculated, data.admin_override || {})
         : calculatePublicBookingPrice(data);
@@ -51,10 +63,12 @@ function applyServerPricing(allowAdminOverrides) {
       data.luggage_vehicle_surcharge = pricing.customPrice != null ? null : vehicleSurcharge;
 
       // The browser can display an estimate, but only this middleware sets persisted prices.
-      data.outbound_night_surcharge = calculated.outboundNight;
-      data.return_night_surcharge = calculated.returnNight;
-      data.night_surcharge = calculated.night;
-      data.original_price = calculated.base;
+      // A manual price covers the whole trip, so e-mails never show the grid fare beside it.
+      const manual = pricing.customPrice != null;
+      data.outbound_night_surcharge = manual ? 0 : calculated.outboundNight;
+      data.return_night_surcharge = manual ? 0 : calculated.returnNight;
+      data.night_surcharge = manual ? 0 : calculated.night;
+      data.original_price = manual ? pricing.customPrice : calculated.base;
       data.price = pricing.finalPrice;
       data.discount_amount = pricing.discountAmount;
       data.promo_code = pricing.discountLabel;
@@ -360,7 +374,7 @@ await sendEmail("booking-admin", {
   }
 }
 
-router.post("/admin", requireAdmin, validateEmailInput("customer_email"), validatePhoneInput("customer_phone"), validateBookingCapacity, preventDuplicateEmails(), applyServerPricing(true), createBooking);
-router.post("/", ...emailRateLimits(), validateEmailInput("customer_email"), validatePhoneInput("customer_phone"), validateBookingCapacity, preventDuplicateEmails(), applyServerPricing(false), createBooking);
+router.post("/admin", requireAdmin, validateEmailInput("customer_email"), validatePhoneInput("customer_phone"), validateAdminBookingCapacity, preventDuplicateEmails(), applyServerPricing(true), createBooking);
+router.post("/", ...emailRateLimits(), rejectPublicOverride, validateEmailInput("customer_email"), validatePhoneInput("customer_phone"), validateBookingCapacity, preventDuplicateEmails(), applyServerPricing(false), createBooking);
 
 export default router;

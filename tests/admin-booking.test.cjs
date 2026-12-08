@@ -14,7 +14,7 @@ function load(file,bindings,names){
  return vm.runInNewContext(source+'\n;({'+names.join(',')+'})',{...bindings});
 }
 const phoneValidation = load('middleware/phoneValidation.js', {phone}, ['validatePhoneInput']);
-const pricing=load('utils/pricing.js',{},['calculateBookingPrice','calculateAdminFinalPrice','calculatePublicBookingPrice','isSupportedService','normalizeBookingNumbers']);
+const pricing=load('utils/pricing.js',{ADMIN_QUANTITY_MAX:999},['calculateBookingPrice','calculateAdminFinalPrice','calculatePublicBookingPrice','isSupportedService','normalizeBookingNumbers']);
 const validation=load('middleware/validation.js',{},['validateBookingData']);
 const emailValidation=load('middleware/emailValidation.js',{},['validateEmailInput']);
 const protection=load('middleware/emailProtection.js',{...crypto,rateLimit},['emailRateLimits','preventDuplicateEmails']);
@@ -31,7 +31,7 @@ function fixture(options={}){
  };}};
  const console={log:(...x)=>logs.push(x),error:(...x)=>logs.push(x)};
  const {requireAdmin}=load('middleware/requireAdmin.js',{supabase,process:{env},console},['requireAdmin']);
- const bindings={...load('utils/pricing.js',{},['formatBookingBasePrice','storedBookingPricing']),...load("utils/bookingCapacity.js",{},["bookingCapacityIssue","validateBookingCapacity","displayBookingVehicle","CHILD_SEAT_POLICY"]),...phoneValidation,express,supabase,process:{env},console,requireAdmin,...pricing,...validation,...emailValidation,...protection,
+ const bindings={...load('utils/pricing.js',{ADMIN_QUANTITY_MAX:999},['formatBookingBasePrice','storedBookingPricing']),...load("utils/bookingCapacity.js",{},["bookingCapacityIssue","validateBookingCapacity","displayBookingVehicle","CHILD_SEAT_POLICY","validateAdminBookingCapacity","hasManualPrice","isAgreedAdminBooking"]),...phoneValidation,express,supabase,process:{env},console,requireAdmin,...pricing,...validation,...emailValidation,...protection,
   sendEmail:async(...args)=>{emails.push(args);return{id:'mock-email-id'};},FROM_EMAIL:'Company <booking@example.com>',REPLY_TO:'admin@example.com',
   generateReference:async()=>'TEST-ADMIN',generateToken:()=>'mock-confirm-token',sanitizeMarketingAttribution:()=>null,
   syncBookingCalendarEvents:async()=>{calendar++;return{outboundEventId:'mock-event',returnEventId:null};}};
@@ -61,7 +61,7 @@ for(const options of [{outage:true},{unconfigured:true}])test('admin fails close
 });
 test('public pricing ignores forged overrides and preserves pending workflow',async t=>{
  const f=fixture();await serve(t,f,async request=>{
-  assert.equal((await request('/api/bookings',null,{...valid,price:1,priceOverride:1,adminCustomPrice:1,discount:99,admin_override:{custom_price:1},internal_note:'forged',admin_user_id:'forged'})).status,200);
+  assert.equal((await request('/api/bookings',null,{...valid,price:1,priceOverride:1,adminCustomPrice:1,discount:99,internal_note:'forged',admin_user_id:'forged'})).status,200);
   const booking=f.inserts[0].data;assert.equal(booking.price,80);assert.equal(booking.status,'pending');assert.equal(booking.admin_user_id,undefined);assert.equal(booking.internal_note,undefined);
   assert.equal(f.calendar,1);assert.equal(f.emails.length,2);assert.equal(f.emails[0][1].template.id,'pending-template');
  });
@@ -116,5 +116,31 @@ test('admin invalid phone cannot create a booking, audit, calendar event or emai
   const result=await request('/api/bookings/admin','admin-token',{...valid,customer_phone:'07400123456',phone_country:'FR'});
   assert.equal(result.status,400);assert.equal(result.body.code,'INVALID_PHONE');
   assert.equal(f.inserts.length,0);assert.equal(f.calendar,0);assert.equal(f.emails.length,0);
+ });
+});
+
+for(const admin_override of [{custom_price:1},{custom_price:500},{discount:{type:'percent',amount:99}},{}])test('a customer can never send an administrator price '+JSON.stringify(admin_override),async t=>{
+ const f=fixture();await serve(t,f,async request=>{
+  // Even a valid admin token does not authorize an override on the public route.
+  for(const token of [null,'member-token','admin-token']){const r=await request('/api/bookings',token,{...valid,admin_override});assert.equal(r.status,400);assert.equal(r.body.code,'ADMIN_PRICE_FORBIDDEN');}
+  assert.equal((await request('/api/bookings/admin','member-token',{...valid,passengers:20,luggage:12,admin_override})).status,403);
+  assert.equal(f.inserts.length,0);assert.equal(f.emails.length,0);assert.equal(f.calendar,0);
+ });
+});
+for(const [service_type,passengers,children,luggage,calculated] of [['cdg-paris',20,0,12,900],['cdg-paris',10,2,12,220],['beauvais-paris',9,0,3,900],['cdg-paris',8,0,8,130],['other',20,5,30,900]])test('admin free entry with a manual price '+[service_type,passengers,children,luggage],async t=>{
+ const f=fixture();await serve(t,f,async request=>{
+  const body={...valid,service_type,passengers,children,luggage,booking_time:'23:00',vehicle_type:'Luxury Van 7 seats',admin_override:{custom_price:900}};
+  assert.equal((await request('/api/bookings/admin','admin-token',body)).status,200);
+  const b=f.inserts[0].data;assert.equal(b.passengers,passengers);assert.equal(b.children,children);assert.equal(b.luggage,luggage);
+  assert.equal(b.price,900);assert.equal(b.original_price,900);assert.equal(b.night_surcharge,0);assert.equal(b.price_override,true);assert.equal(b.luggage_vehicle_surcharge,null);assert.equal(b.admin_user_id,'admin-id');
+  assert.equal(b.calculated_price,service_type==='other'||calculated===900?900:calculated+10);
+  for(const [,message] of f.emails){const v=message.template.variables;assert.equal(v.passengers,String(passengers));assert.equal(v.luggage,String(luggage));assert.equal(v.price_total,'900€');assert.equal(v.price_base,'900€');assert.equal(v.price_night,'0€');if(passengers+children>8)assert.match(v.vehicle,/^Several vehicles/);}
+ });
+});
+test('admin large group still needs a manual price and whole quantities',async t=>{
+ const f=fixture();await serve(t,f,async request=>{
+  for(const extra of [{},{admin_override:{}},{admin_override:{custom_price:0}},{admin_override:{custom_price:'900'}},{passengers:1.5,admin_override:{custom_price:900}},{passengers:1000,admin_override:{custom_price:900}},{luggage:'more-than-8',admin_override:{custom_price:900}}])
+   assert.equal((await request('/api/bookings/admin','admin-token',{...valid,passengers:20,luggage:12,...extra})).status,400,JSON.stringify(extra));
+  assert.equal(f.inserts.length,0);assert.equal(f.emails.length,0);
  });
 });

@@ -1,5 +1,5 @@
 import { formatBookingBasePrice, isSupportedService } from "../utils/pricing.js";
-import { bookingCapacityIssue, validateBookingCapacity, displayBookingVehicle, CHILD_SEAT_POLICY } from "../utils/bookingCapacity.js";
+import { bookingCapacityIssue, isAgreedAdminBooking, displayBookingVehicle, CHILD_SEAT_POLICY } from "../utils/bookingCapacity.js";
 import { normalizeTime } from "../utils/normalizeTime.js";
 import { sendEmail } from "../utils/sendEmail.js";
 import { emailRateLimits, preventDuplicateEmails } from "../middleware/emailProtection.js";
@@ -115,10 +115,12 @@ function calculatePrice(data) {
 
 
 function buildEmailData(booking) {
-  const outboundNight = isNightTime(booking.booking_time) ? NIGHT_SURCHARGE : 0;
+  // An agreed total already includes any night travel.
+  const agreed = hasAgreedTotal(booking);
+  const outboundNight = !agreed && isNightTime(booking.booking_time) ? NIGHT_SURCHARGE : 0;
 
   const returnNight =
-    booking.trip_type === "round_trip" && isNightTime(booking.return_time)
+    !agreed && booking.trip_type === "round_trip" && isNightTime(booking.return_time)
       ? NIGHT_SURCHARGE
       : 0;
 
@@ -316,9 +318,13 @@ router.post("/modify", ...emailRateLimits(), validateEmailInput("customer_email"
       notes: notes ?? booking.notes
     };
 
+    // Quantities already accepted stay valid; any new quantity follows the online rules.
+    const sameQuantities = ["passengers", "children", "luggage"].every(field =>
+      String(mergedBooking[field] ?? "") === String(booking[field] ?? ""));
     const capacityIssue = bookingCapacityIssue({ ...req.body,
       passengers: mergedBooking.passengers, children: mergedBooking.children,
-      vehicle_type: mergedBooking.vehicle_type, luggage: mergedBooking.luggage });
+      vehicle_type: mergedBooking.vehicle_type, luggage: mergedBooking.luggage },
+      { quoted: sameQuantities && isAgreedAdminBooking(booking), stored: sameQuantities });
     if (capacityIssue) return res.status(400).json({ success: false, ...capacityIssue });
 
     if (!isSupportedService(mergedBooking.service_type) &&

@@ -1,3 +1,5 @@
+import { ADMIN_QUANTITY_MAX } from "./bookingCapacity.js";
+
 export const NIGHT_SURCHARGE = 10;
 
 // This mirrors the public calculator. The server remains the authoritative source.
@@ -36,8 +38,9 @@ export function isNightTime(time) {
 
 // Validate counts only: luggage is an exact 0–8 large-suitcase count.
 // Historical records are never repriced during confirmation or schema migration.
-export function normalizeBookingNumbers(data) {
-  const limits = { passengers: [1, 8, 1], children: [0, 8, 0], luggage: [0, 8, 0],
+export function normalizeBookingNumbers(data, { quoted = false } = {}) {
+  const most = quoted ? ADMIN_QUANTITY_MAX : 8;
+  const limits = { passengers: [1, most, 1], children: [0, most, 0], luggage: [0, most, 0],
     baby_seats: [0, 10, 0], child_seats: [0, 10, 0] };
   const normalized = {};
   for (const [field, [min, max, fallback]] of Object.entries(limits)) {
@@ -52,10 +55,10 @@ export function normalizeBookingNumbers(data) {
   return normalized;
 }
 
-export function calculateBookingPrice(data, { allowCustomService = false } = {}) {
+export function calculateBookingPrice(data, { allowCustomService = false, quoted = false } = {}) {
   const serviceType = data.service_type;
   if (serviceType === "other" && allowCustomService) {
-    normalizeBookingNumbers(data);
+    normalizeBookingNumbers(data, { quoted });
     const price = data.admin_override?.custom_price;
     if (typeof price !== "number" || !Number.isFinite(price) || price <= 0) {
       throw new Error("Other requires a custom price greater than 0.");
@@ -70,8 +73,13 @@ export function calculateBookingPrice(data, { allowCustomService = false } = {})
     throw new Error("Unsupported service type.");
   }
 
-  const counts = normalizeBookingNumbers(data);
+  const counts = normalizeBookingNumbers(data, { quoted });
   const people = counts.passengers + counts.children;
+  // Beyond the published grid there is no automatic fare: the manual price is the only amount.
+  if (quoted && !grid.default && people > SERVICE_MAX[serviceType]) {
+    const price = data.admin_override.custom_price;
+    return { base: price, outboundNight: 0, returnNight: 0, night: 0, vehicleSurcharge: 0, total: price };
+  }
   // Preserve the existing public calculator's service cap for valid integers.
   const base = grid.default ?? grid[Math.min(people, SERVICE_MAX[serviceType])];
   if (!Number.isFinite(base) || base <= 0) throw new Error("No fare is available for this booking.");

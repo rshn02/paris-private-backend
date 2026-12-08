@@ -1,5 +1,5 @@
 import { formatBookingBasePrice, storedBookingPricing } from "../utils/pricing.js";
-import { bookingCapacityIssue, validateBookingCapacity, displayBookingVehicle, CHILD_SEAT_POLICY } from "../utils/bookingCapacity.js";
+import { bookingCapacityIssue, isAgreedAdminBooking, displayBookingVehicle, CHILD_SEAT_POLICY } from "../utils/bookingCapacity.js";
 import { sendEmail } from "../utils/sendEmail.js";
 import { emailRateLimits, preventDuplicateEmails } from "../middleware/emailProtection.js";
 import express from "express";
@@ -33,7 +33,7 @@ router.post("/", ...emailRateLimits(), preventDuplicateEmails(), async (req, res
       });
     }
 
-    const capacityIssue = bookingCapacityIssue(booking);
+    const capacityIssue = bookingCapacityIssue(booking, { quoted: isAgreedAdminBooking(booking), stored: true });
     if (capacityIssue) return res.status(400).json({ success: false, ...capacityIssue });
 
     if (booking.status === "confirmed") {

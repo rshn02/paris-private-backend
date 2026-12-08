@@ -55,7 +55,7 @@ function fixture(route, options={}) {
     return query;
   }};
   const originalValidation=load('middleware/validation.js',{},['validateBookingData']);
-  const bindings={...load('utils/pricing.js',{},['formatBookingBasePrice','storedBookingPricing']),...load("utils/bookingCapacity.js",{},["bookingCapacityIssue","validateBookingCapacity","displayBookingVehicle","CHILD_SEAT_POLICY"]),...phoneValidation,express,normalizeTime,console:quiet,...validation,...protection,...originalValidation,sendEmail,supabase,
+  const bindings={...load('utils/pricing.js',{ADMIN_QUANTITY_MAX:999},['formatBookingBasePrice','storedBookingPricing']),...load("utils/bookingCapacity.js",{},["bookingCapacityIssue","validateBookingCapacity","displayBookingVehicle","CHILD_SEAT_POLICY","validateAdminBookingCapacity","hasManualPrice","isAgreedAdminBooking"]),...phoneValidation,express,normalizeTime,console:quiet,...validation,...protection,...originalValidation,sendEmail,supabase,
     FROM_EMAIL:'Company <booking@example.com>',REPLY_TO:'company@gmail.com',
     process:{env:{ADMIN_EMAIL:'admin@example.com',CLIENT_URL:'https://example.com',RESEND_TEMPLATE_CONTACT:'contact-template',RESEND_TEMPLATE_PENDING:'pending-template',RESEND_TEMPLATE_CONFIRMED:'confirmed-template',RESEND_TEMPLATE_MODIFIED:'modified-template',RESEND_TEMPLATE_CANCELLED:'cancelled-template'}},
     sanitizeMarketingAttribution:()=>null,cleanMarketingService:()=>'',formatInternalMarketingAttribution:()=>'',
@@ -63,7 +63,7 @@ function fixture(route, options={}) {
     requireAdmin:(req,res,next)=>{req.adminUser={id:"synthetic-admin"};next();},isSupportedService:()=>true,
     calculateBookingPrice:()=>({base:80,night:0,outboundNight:0,returnNight:0}),
     calculatePublicBookingPrice:()=>({finalPrice:80,discountAmount:0,discountLabel:''}),calculateAdminFinalPrice:()=>({finalPrice:80,discountAmount:0,discountLabel:''})};
-  Object.assign(bindings,load('utils/pricing.js',{},['calculateBookingPrice','calculatePublicBookingPrice','calculateAdminFinalPrice','isSupportedService']));
+  Object.assign(bindings,load('utils/pricing.js',{ADMIN_QUANTITY_MAX:999},['calculateBookingPrice','calculatePublicBookingPrice','calculateAdminFinalPrice','isSupportedService']));
   const {router}=load('routes/'+route+'.js',bindings,['router']);
   const app=express(); app.set('trust proxy',1); app.use(express.json());app.use(router);
   return {app,calls,logs,calendarCalls,get updates(){return updates},get inserts(){return inserts},get booking(){return booking}};
@@ -94,7 +94,7 @@ for(const url of ['/','/admin']){
  });
  for(const counts of [{passengers:9,children:0},{passengers:8,children:1},{passengers:1,children:8},{passengers:8,children:8},{passengers:99,children:0}])test('direct create '+url+' rejects oversized group '+JSON.stringify(counts),async t=>{
   const f=fixture('booking');await serve(t,f,async post=>{
-   const r=await post({...validBooking,...counts,vehicle_type:van},url);assert.equal(r.status,400);assert.equal(r.body.code,'GROUP_CONTACT_REQUIRED');assert.match(r.body.message,/two vehicles/);assert.equal(new URL(r.body.contact_url).pathname,'/contact');noEffects(f);
+   const r=await post({...validBooking,...counts,vehicle_type:van},url);assert.equal(r.status,400);assert.equal(r.body.code,'GROUP_CONTACT_REQUIRED');assert.match(r.body.message,/several vehicles/);assert.equal(new URL(r.body.contact_url).pathname,'/contact');noEffects(f);
   });
  });
 }
@@ -135,7 +135,7 @@ test('partial edit uses existing children and rejects combined nine before uncha
 test('legacy large group can still find and cancel; notification does not imply single van acceptance',async t=>{
  const f=fixture('manage',{booking:{passengers:8,children:1,vehicle_type:van}});await serve(t,f,async post=>{
   const identity={booking_number:'TEST-1',customer_email:validBooking.customer_email};assert.equal((await post(identity,'/find')).status,200);assert.equal((await post(identity,'/cancel')).status,200);
-  assert.equal(f.booking.status,'cancelled');for(const {payload} of f.calls){assert.match(payload.template.variables.vehicle,/requires confirmation/);assert.match(payload.template.variables.vehicle,/two vehicles/);assert.doesNotMatch(payload.template.variables.vehicle,/1–8 passengers/);}
+  assert.equal(f.booking.status,'cancelled');for(const {payload} of f.calls){assert.match(payload.template.variables.vehicle,/requires confirmation/);assert.match(payload.template.variables.vehicle,/several vehicles/);assert.doesNotMatch(payload.template.variables.vehicle,/1–8 passengers/);}
  });
 });
 test('already confirmed legacy nine does not return ordinary confirmation success',async t=>{
@@ -161,4 +161,32 @@ test('legacy decimal count strings retain API compatibility',async t=>{
  const f=fixture('booking');await serve(t,f,async post=>{
   const r=await post({...validBooking,passengers:' 6 ',children:' 2 ',vehicle_type:van});assert.equal(r.status,200);assert.equal(f.booking.passengers,6);assert.equal(f.booking.children,2);assert.equal(f.booking.price,130);
  });
+});
+
+const agreed={passengers:20,children:0,luggage:12,vehicle_type:van,price:900,original_price:900,price_override:true,admin_user_id:'admin-id',luggage_vehicle_surcharge:null,booking_time:'23:00'};
+test('customer can confirm a large booking agreed with the administrator',async t=>{
+ const f=fixture('confirm',{booking:agreed});await serve(t,f,async post=>{
+  assert.equal((await post({token:'synthetic-token'})).status,200);assert.equal(f.booking.status,'confirmed');assert.equal(f.calls.length,2);
+  for(const {payload} of f.calls){const v=payload.template.variables;assert.equal(v.passengers,'20');assert.equal(v.luggage,'12');assert.equal(v.price_base,'900€');assert.equal(v.price_total,'900€');assert.match(v.vehicle,/^Several vehicles/);}
+ });
+});
+test('manage: agreed quantities and price survive other edits, new oversized quantities do not pass',async t=>{
+ const f=fixture('manage',{booking:agreed});await serve(t,f,async post=>{
+  const id={booking_number:'TEST-1',customer_email:validBooking.customer_email};
+  const found=(await post(id,'/find')).body.booking;assert.equal(found.passengers,20);assert.equal(found.luggage,12);assert.equal(found.price,900);assert.equal(found.has_agreed_total,true);assert.equal(found.admin_user_id,undefined);
+  let n=1;for(const change of [{passengers:21},{luggage:13},{children:1},{passengers:9}]){const r=await post({...id,...change},'/modify','203.0.113.'+(10+n),'00000000-0000-4000-8000-00000000001'+n++);assert.equal(r.status,400,JSON.stringify(change));noEffects(f);}
+  assert.equal((await post({...id,passengers:20,children:0,luggage:12,notes:'New terminal'},'/modify')).status,200);assert.equal(f.booking.passengers,20);assert.equal(f.booking.price,900);
+  for(const {payload} of f.calls){assert.equal(payload.template.variables.price_total,'900€');assert.equal(payload.template.variables.price_night,'0€');}
+ });
+});
+test('a customer cannot forge the administrator marker while modifying',async t=>{
+ const f=fixture('manage',{booking:{passengers:8,children:0,luggage:5,vehicle_type:van}});await serve(t,f,async post=>{
+  const r=await post({...validBooking,booking_number:'TEST-1',passengers:20,luggage:12,vehicle_type:van,admin_user_id:'admin-id',price_override:true,admin_override:{custom_price:1}},'/modify');assert.equal(r.status,400);noEffects(f);
+ });
+});
+test('bookings accepted at 8/8 before the new rule can be confirmed and edited, not newly created by edit',async t=>{
+ const old={passengers:8,children:0,luggage:8,vehicle_type:van,price:130,original_price:130,luggage_vehicle_surcharge:0};
+ const c=fixture('confirm',{booking:old});await serve(t,c,async post=>assert.equal((await post({token:'synthetic-token'})).status,200));
+ const m=fixture('manage',{booking:old});await serve(t,m,async post=>assert.equal((await post({booking_number:'TEST-1',customer_email:validBooking.customer_email,notes:'Flight'},'/modify')).status,200));
+ const n=fixture('manage',{booking:{...old,luggage:7}});await serve(t,n,async post=>{const r=await post({booking_number:'TEST-1',customer_email:validBooking.customer_email,luggage:8},'/modify');assert.equal(r.status,400);assert.equal(r.body.code,'GROUP_LUGGAGE_CONTACT_REQUIRED');noEffects(n);});
 });

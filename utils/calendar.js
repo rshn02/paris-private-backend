@@ -100,6 +100,7 @@ function buildDescription(booking, leg = "outbound") {
     `Time: ${time || ""}`,
     `Passengers: ${booking.passengers || 0}`,
     `Children: ${booking.children || 0}`,
+    `Large suitcases: ${booking.luggage ?? ""}`,
     `Baby seats: ${booking.baby_seats || 0}`,
     `Child seats: ${booking.child_seats || 0}`,
     `Flight number: ${booking.flight_number || ""}`,

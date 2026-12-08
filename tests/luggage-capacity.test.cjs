@@ -55,7 +55,7 @@ function fixture(route, options={}) {
     return query;
   }};
   const originalValidation=load('middleware/validation.js',{},['validateBookingData']);
-  const bindings={...load('utils/pricing.js',{},['formatBookingBasePrice','storedBookingPricing']),...load("utils/bookingCapacity.js",{},["bookingCapacityIssue","validateBookingCapacity","displayBookingVehicle","CHILD_SEAT_POLICY"]),...phoneValidation,express,normalizeTime,console:quiet,...validation,...protection,...originalValidation,sendEmail,supabase,
+  const bindings={...load('utils/pricing.js',{ADMIN_QUANTITY_MAX:999},['formatBookingBasePrice','storedBookingPricing']),...load("utils/bookingCapacity.js",{},["bookingCapacityIssue","validateBookingCapacity","displayBookingVehicle","CHILD_SEAT_POLICY","validateAdminBookingCapacity","hasManualPrice","isAgreedAdminBooking"]),...phoneValidation,express,normalizeTime,console:quiet,...validation,...protection,...originalValidation,sendEmail,supabase,
     FROM_EMAIL:'Company <booking@example.com>',REPLY_TO:'company@gmail.com',
     process:{env:{ADMIN_EMAIL:'admin@example.com',CLIENT_URL:'https://example.com',RESEND_TEMPLATE_CONTACT:'contact-template',RESEND_TEMPLATE_PENDING:'pending-template',RESEND_TEMPLATE_CONFIRMED:'confirmed-template',RESEND_TEMPLATE_MODIFIED:'modified-template',RESEND_TEMPLATE_CANCELLED:'cancelled-template'}},
     sanitizeMarketingAttribution:()=>null,cleanMarketingService:()=>'',formatInternalMarketingAttribution:()=>'',
@@ -63,7 +63,7 @@ function fixture(route, options={}) {
     requireAdmin:(req,res,next)=>{req.adminUser={id:"synthetic-admin"};next();},isSupportedService:()=>true,
     calculateBookingPrice:()=>({base:80,night:0,outboundNight:0,returnNight:0}),
     calculatePublicBookingPrice:()=>({finalPrice:80,discountAmount:0,discountLabel:''}),calculateAdminFinalPrice:()=>({finalPrice:80,discountAmount:0,discountLabel:''})};
-  Object.assign(bindings,load('utils/pricing.js',{},['calculateBookingPrice','calculatePublicBookingPrice','calculateAdminFinalPrice','isSupportedService']));
+  Object.assign(bindings,load('utils/pricing.js',{ADMIN_QUANTITY_MAX:999},['calculateBookingPrice','calculatePublicBookingPrice','calculateAdminFinalPrice','isSupportedService']));
   const {router}=load('routes/'+route+'.js',bindings,['router']);
   const app=express(); app.set('trust proxy',1); app.use(express.json());app.use(router);
   return {app,calls,logs,calendarCalls,get updates(){return updates},get inserts(){return inserts},get booking(){return booking}};
@@ -98,8 +98,8 @@ for(const route of ['public','admin','modify','confirm'])for(const bags of [2,3,
  const f=fixture(route==='public'||route==='admin'?'booking':route==='confirm'?'confirm':'manage',{booking:{passengers:2,children:0,luggage:bags,vehicle_type:'Premium Sedan'}});
  await serve(t,f,async post=>{const r=await post(route==='confirm'?{token:'synthetic-token'}:{...validBooking,booking_number:'TEST-1',passengers:2,children:0,luggage:bags,vehicle_type:'Premium Sedan',notes:'New note'},route==='admin'?'/admin':route==='modify'?'/modify':'/');assert.equal(r.status,bags<=3?200:400);if(bags===4){assert.equal(r.body.code,'SEDAN_LUGGAGE_CAPACITY_EXCEEDED');noEffects(f);}});
 });
-for(const [passengers,children,bags,code]of [[8,0,8,null],[6,2,8,null],[8,1,8,'GROUP_CONTACT_REQUIRED'],[8,0,9,'LUGGAGE_CONTACT_REQUIRED'],[8,1,9,'GROUP_CONTACT_REQUIRED']])test('combined people/large suitcases '+[passengers,children,bags],async t=>{
- const f=fixture('booking');await serve(t,f,async post=>{const r=await post({...validBooking,passengers,children,luggage:bags,vehicle_type:van,baby_seats:1,child_seats:1});assert.equal(r.status,code?400:200);if(code){assert.equal(r.body.code,code);noEffects(f);}else{assert.equal(f.booking.luggage,bags);assert.equal(f.booking.price,130);}});
+for(const [passengers,children,bags,code]of [[8,0,7,null],[7,0,7,null],[6,2,7,null],[6,0,8,null],[7,0,8,'GROUP_LUGGAGE_CONTACT_REQUIRED'],[8,0,8,'GROUP_LUGGAGE_CONTACT_REQUIRED'],[6,2,8,'GROUP_LUGGAGE_CONTACT_REQUIRED'],[8,1,8,'GROUP_CONTACT_REQUIRED'],[8,0,9,'LUGGAGE_CONTACT_REQUIRED'],[8,1,9,'GROUP_CONTACT_REQUIRED']])test('combined people/large suitcases '+[passengers,children,bags],async t=>{
+ const f=fixture('booking');await serve(t,f,async post=>{const r=await post({...validBooking,passengers,children,luggage:bags,vehicle_type:van,baby_seats:1,child_seats:1});assert.equal(r.status,code?400:200);if(code){assert.equal(r.body.code,code);noEffects(f);}else{assert.equal(f.booking.luggage,bags);assert.equal(f.booking.price,({6:110,7:120,8:130})[passengers+children]);}});
 });
 test('partial/no-op edit validates stored luggage above eight; lookup and cancellation remain available',async t=>{
  const f=fixture('manage',{booking:{passengers:2,children:0,luggage:9,vehicle_type:van}});await serve(t,f,async post=>{const body={booking_number:'TEST-1',customer_email:validBooking.customer_email};assert.equal((await post(body,'/modify')).status,400);noEffects(f);assert.equal((await post(body,'/find')).status,200);assert.equal((await post(body,'/cancel')).status,200);assert.equal(f.booking.luggage,9);assert.equal(f.booking.status,'cancelled');});
@@ -108,7 +108,7 @@ for(const field of ['suitcases','suitcase_count','large_suitcases','bags'])test(
  const f=fixture('booking');await serve(t,f,async post=>{const r=await post({...validBooking,passengers:2,children:0,luggage:0,vehicle_type:van,[field]:9});assert.equal(r.status,400);noEffects(f);});
 });
 test('fare tables, caps and surcharges remain identical to the pre-luggage baseline',()=>{
- const values=load('utils/pricing.js',{},['PRICING','SERVICE_MAX','NIGHT_SURCHARGE','calculateBookingPrice']);
+ const values=load('utils/pricing.js',{ADMIN_QUANTITY_MAX:999},['PRICING','SERVICE_MAX','NIGHT_SURCHARGE','calculateBookingPrice']);
  assert.deepEqual(JSON.parse(JSON.stringify({PRICING:values.PRICING,SERVICE_MAX:values.SERVICE_MAX,NIGHT_SURCHARGE:values.NIGHT_SURCHARGE})),require('./fixtures/phase2d-pricing-baseline.json'));
  for(const service_type of Object.keys(values.PRICING))for(const passengers of [1,6,8])for(let luggage=0;luggage<=8;luggage++){
   const data={service_type,passengers,children:0,luggage,baby_seats:1,child_seats:1,trip_type:'round_trip',booking_time:'23:00',return_time:'05:00'};
@@ -156,7 +156,7 @@ test('legacy notes-only modification does not add a retrospective luggage fee',a
  await serve(t,f,async post=>{const r=await post({booking_number:'TEST-1',customer_email:validBooking.customer_email,notes:'Changed flight information'},'/modify');assert.equal(r.status,200);assert.equal(f.booking.price,80);assert.equal(f.booking.luggage_vehicle_surcharge,null);});
 });
 test('round trip, both night legs and luggage fee are charged once with discounts unchanged',()=>{
- const p=load('utils/pricing.js',{},['calculateBookingPrice','calculateAdminFinalPrice']);
+ const p=load('utils/pricing.js',{ADMIN_QUANTITY_MAX:999},['calculateBookingPrice','calculateAdminFinalPrice']);
  const result=p.calculateBookingPrice({...validBooking,passengers:1,children:1,luggage:4,trip_type:'round_trip',booking_time:'23:00',return_time:'05:00'});
  assert.equal(result.base,80);assert.equal(result.night,20);assert.equal(result.vehicleSurcharge,5);assert.equal(result.total,185);
  assert.equal(p.calculateAdminFinalPrice(result,{discount:{type:'fixed',amount:10}}).finalPrice,175);
